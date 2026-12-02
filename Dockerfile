@@ -18,6 +18,7 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY pyproject.toml .
 COPY app ./app
+COPY skills ./skills
 
 # 以非 root 运行：容器内进程可访问 LLM 凭据与审批数据，没必要给它 root。
 RUN useradd --create-home --uid 10001 appuser && chown -R appuser:appuser /app

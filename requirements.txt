@@ -10,6 +10,7 @@ asyncpg==0.29.0
 sqlalchemy[asyncio]==2.0.35
 pymilvus==2.4.7
 python-dotenv==1.0.1
+pyyaml==6.0.2
 structlog==24.4.0
 # 短期记忆的 token 预算依赖真实分词；缺失时会退化为字符数估算。
 tiktoken==0.7.0

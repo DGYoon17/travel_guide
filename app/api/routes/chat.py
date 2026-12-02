@@ -4,13 +4,13 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator
-from typing import Union
+from typing import Any, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 
-from app.agent.travel_orchestrator import RunRequest, TravelOrchestrator
 from app.core.logging import get_logger
+from app.core.runtime.types import RunRequest
 from app.core.security.auth import require_scopes
 from app.core.security.principal import Principal, Scope
 from app.domain.schemas import (
@@ -24,7 +24,16 @@ logger = get_logger(__name__)
 router = APIRouter(tags=["chat"])
 
 
-def get_orchestrator(request: Request) -> TravelOrchestrator:
+def get_orchestrator(request: Request, domain: str | None = None) -> Any:
+    orchestrators: dict[str, Any] = getattr(request.app.state, "orchestrators", {}) or {}
+    if domain:
+        target = orchestrators.get(domain.lower().strip())
+        if target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"未启用名为 {domain} 的业务扩展域（可用：{sorted(orchestrators.keys())}）",
+            )
+        return target
     orchestrator = getattr(request.app.state, "orchestrator", None)
     if orchestrator is None:
         raise HTTPException(
@@ -44,8 +53,8 @@ async def chat(
     request: Request,
     response: Response,
     principal: Principal = Depends(require_scopes(Scope.CHAT)),
-    orchestrator: TravelOrchestrator = Depends(get_orchestrator),
 ) -> Union[ChatResponse, StreamingResponse]:
+    orchestrator = get_orchestrator(request, body.domain)
     user_text = body.user_text()
     if not user_text:
         raise HTTPException(
@@ -59,6 +68,8 @@ async def chat(
         user_text=user_text,
         session_id=body.session_id,
         trace_id=trace_id,
+        parent_node_id=body.parent_node_id,
+        domain=body.domain,
     )
 
     if body.stream:
@@ -120,4 +131,9 @@ async def chat(
         missing_fields=outcome.missing_fields,
         degraded=outcome.degraded,
         finish_reason=outcome.finish_reason,
+        domain=outcome.domain or None,
+        skill=outcome.skill,
+        skill_version=outcome.skill_version,
+        node_id=outcome.node_id,
+        steered=outcome.steered,
     )

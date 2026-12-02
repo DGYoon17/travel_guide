@@ -39,11 +39,15 @@ async def health(request: Request) -> HealthStatus:
             checks["redis"] = False
             details.append(f"redis:{exc!s}")
 
-    # ---------------------------------------------------------------- Milvus
-    milvus = getattr(state, "milvus", None)
-    checks["milvus"] = bool(milvus is not None and milvus.connected)
-    if not checks["milvus"]:
-        details.append("milvus:未连接（知识库检索不可用）")
+    # ---------------------------------------------------------------- 向量知识库（默认 pgvector / memory，兼容 milvus）
+    vec_store = getattr(state, "vector_store", None) or getattr(state, "milvus", None)
+    checks["milvus"] = bool(vec_store is not None and vec_store.connected)
+    checks["vector_store"] = checks["milvus"]
+    if not checks["vector_store"]:
+        details.append(f"vector_store({settings.vector_backend}):未连接（知识库检索不可用）")
+    else:
+        backend_label = getattr(vec_store, "backend_name", settings.vector_backend)
+        details.append(f"vector_store:{backend_label}")
 
     # ---------------------------------------------------------------- Postgres
     engine = getattr(state, "db_engine", None)

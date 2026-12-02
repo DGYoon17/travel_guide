@@ -36,6 +36,8 @@ class ChatRequest(BaseModel):
     )
     stream: bool = False
     session_id: Optional[str] = Field(None, description="会话 ID；缺省由服务端生成并回传")
+    domain: Optional[str] = Field(None, description="目标业务域扩展（如 travel / procurement）；缺省使用系统默认域")
+    parent_node_id: Optional[str] = Field(None, description="树状会话指定父节点 ID（用于多方案分支探索）")
     locale: str = Field("zh-CN", description="语言区域")
 
     def user_text(self) -> str:
@@ -81,6 +83,11 @@ class ChatResponse(BaseModel):
     missing_fields: list[str] = Field(default_factory=list)
     degraded: bool = False
     finish_reason: Optional[str] = None
+    domain: Optional[str] = None
+    skill: Optional[str] = None
+    skill_version: Optional[str] = None
+    node_id: Optional[str] = None
+    steered: bool = False
 
 
 class StreamChunkType(str, Enum):
@@ -118,6 +125,11 @@ class StreamChunk(BaseModel):
     intent_confidence: Optional[float] = None
     paradigm: Optional[str] = None
     route_reason: Optional[str] = None
+    domain: Optional[str] = None
+    skill: Optional[str] = None
+    skill_version: Optional[str] = None
+    node_id: Optional[str] = None
+    steered: Optional[bool] = None
     error: Optional[str] = None
 
 

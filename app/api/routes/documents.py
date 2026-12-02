@@ -30,12 +30,14 @@ router = APIRouter(tags=["documents"])
 
 
 def _store(request: Request):
-    milvus = getattr(request.app.state, "milvus", None)
-    if milvus is None or not milvus.connected:
+    store = getattr(request.app.state, "vector_store", None) or getattr(
+        request.app.state, "milvus", None
+    )
+    if store is None or not store.connected:
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Milvus 未连接，无法访问知识库"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="向量知识库未连接，无法访问知识库"
         )
-    return milvus
+    return store
 
 
 def _embedder(request: Request) -> EmbeddingService:
@@ -60,17 +62,30 @@ async def ingest_document(
     doc_id = new_doc_id()
     policy_version = body.policy_version or settings.policy_version
     try:
-        milvus.insert_vector(
-            doc_id=doc_id,
-            title=body.title,
-            doc_type=body.doc_type,
-            content=body.content,
-            vector=vector,
-            tenant_id=principal.tenant_id,
-            status=DocumentStatus.DRAFT.value,
-            policy_version=policy_version,
-            effective_from=body.effective_from or "",
-        )
+        if hasattr(milvus, "ainsert_vector"):
+            await milvus.ainsert_vector(
+                doc_id=doc_id,
+                title=body.title,
+                doc_type=body.doc_type,
+                content=body.content,
+                vector=vector,
+                tenant_id=principal.tenant_id,
+                status=DocumentStatus.DRAFT.value,
+                policy_version=policy_version,
+                effective_from=body.effective_from or "",
+            )
+        else:
+            milvus.insert_vector(
+                doc_id=doc_id,
+                title=body.title,
+                doc_type=body.doc_type,
+                content=body.content,
+                vector=vector,
+                tenant_id=principal.tenant_id,
+                status=DocumentStatus.DRAFT.value,
+                policy_version=policy_version,
+                effective_from=body.effective_from or "",
+            )
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"向量库写入失败: {exc}"
@@ -107,7 +122,10 @@ async def publish_document(
 ) -> DocumentIngestResponse:
     """把文档置为 active（或下架）。只有 active 参与检索。"""
     milvus = _store(request)
-    ok = milvus.set_status(body.doc_id, body.status.value, tenant_id=principal.tenant_id)
+    if hasattr(milvus, "aset_status"):
+        ok = await milvus.aset_status(body.doc_id, body.status.value, tenant_id=principal.tenant_id)
+    else:
+        ok = milvus.set_status(body.doc_id, body.status.value, tenant_id=principal.tenant_id)
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
 
@@ -155,7 +173,12 @@ async def search_documents(
 
     vector = await embedder.embed_text(q)
     try:
-        hits = milvus.search(vector, top_k=top_k, tenant_id=principal.tenant_id, statuses=statuses)
+        if hasattr(milvus, "asearch"):
+            hits = await milvus.asearch(
+                vector, top_k=top_k, tenant_id=principal.tenant_id, statuses=statuses
+            )
+        else:
+            hits = milvus.search(vector, top_k=top_k, tenant_id=principal.tenant_id, statuses=statuses)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"检索失败: {exc}"

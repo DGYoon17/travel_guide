@@ -57,6 +57,21 @@ class RunBudget:
         self.prompt_tokens += int(prompt or 0)
         self.completion_tokens += int(completion or 0)
 
+    def tighten(
+        self,
+        *,
+        max_tool_calls: int | None = None,
+        max_total_tokens: int | None = None,
+        deadline_seconds: float | None = None,
+    ) -> None:
+        """按激活技能声明的预算做取小收紧（只收紧不放宽）。"""
+        if max_tool_calls is not None and max_tool_calls > 0:
+            self.max_tool_calls = min(self.max_tool_calls, max_tool_calls)
+        if max_total_tokens is not None and max_total_tokens > 0:
+            self.max_total_tokens = min(self.max_total_tokens, max_total_tokens)
+        if deadline_seconds is not None and deadline_seconds > 0:
+            self.deadline_seconds = min(self.deadline_seconds, deadline_seconds)
+
     @property
     def total_tokens(self) -> int:
         return self.prompt_tokens + self.completion_tokens

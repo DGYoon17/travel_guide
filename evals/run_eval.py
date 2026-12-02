@@ -308,11 +308,29 @@ def run_deterministic() -> dict[str, Any]:
         result = evaluate_trip(policy, build_trip(case), total_cny=case.total_cny, today=REFERENCE_TODAY)
         approval_ok += int(tuple(result.required_roles) == case.expected_roles)
 
+    from app.core.skills.registry import SkillRegistry
+
+    travel_reg = build_travel_registry(include_mcp=False)
+    skill_reg = SkillRegistry(domain="travel")
+    skill_report = skill_reg.load_dir("skills", tool_names=travel_reg.names())
+    full_tool_count = len(travel_reg.names())
+    narrow_skills = [sk for sk in skill_reg.list_skills() if sk.tools is not None]
+    avg_narrow_tools = (
+        statistics.fmean(len(sk.tools) for sk in narrow_skills if sk.tools is not None)
+        if narrow_skills
+        else float(full_tool_count)
+    )
+    schema_reduction = (
+        round((1.0 - avg_narrow_tools / full_tool_count) * 100, 1) if full_tool_count else 0.0
+    )
+
     return {
         "intent_fast_lane": f"{intent_ok}/{len(INTENT_CASES)}",
         "slot_extraction": f"{slot_ok}/{len(SLOT_CASES)}",
         "policy_recall": f"{policy_ok}/{len(POLICY_CASES)}",
         "approval_path": f"{approval_ok}/{len(APPROVAL_CASES)}",
+        "skills_loaded": len(skill_report.loaded),
+        "narrow_skill_schema_reduction_pct": f"{schema_reduction}%",
     }
 
 

@@ -8,8 +8,16 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://travel:travel@postgres:5432/travel
       REDIS_URL: redis://redis:6379/0
+      # 默认采用 pgvector 轻量存储（仅需 app + postgres + redis 三个容器即可完整运行）；
+      # 大规模分布式场景设置 VECTOR_BACKEND=milvus 并通过 `docker compose --profile milvus up -d` 启动。
+      VECTOR_BACKEND: ${VECTOR_BACKEND:-pgvector}
       MILVUS_HOST: milvus-standalone
       MILVUS_PORT: "19530"
+      ACTIVE_DOMAINS: ${ACTIVE_DOMAINS:-travel,procurement}
+      DEFAULT_DOMAIN: ${DEFAULT_DOMAIN:-travel}
+      SKILLS_ENABLED: ${SKILLS_ENABLED:-true}
+      SKILLS_DIR: ${SKILLS_DIR:-skills}
+      SESSION_TREE_ENABLED: ${SESSION_TREE_ENABLED:-true}
       LLM_PROVIDER: ${LLM_PROVIDER:-dashscope}
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
       DASHSCOPE_API_BASE: ${DASHSCOPE_API_BASE:-https://dashscope.aliyuncs.com/compatible-mode/v1}
@@ -29,7 +37,7 @@ services:
       TRAVEL_POLICY_VERSION: ${TRAVEL_POLICY_VERSION:-2026.11-v1}
       ROUTER_MODE: ${ROUTER_MODE:-on}
       POLICY_VERSION: ${POLICY_VERSION:-2026.08-v1}
-      PROMPT_VERSION: ${PROMPT_VERSION:-2026.11.11-1}
+      PROMPT_VERSION: ${PROMPT_VERSION:-2026.12.02-1}
       # 实时数据（MCP）：留空则不注册车次/自驾/酒店/天气/黄历/航班工具
       MCP_ENABLED: ${MCP_ENABLED:-true}
       MCP_TRANSPORT: ${MCP_TRANSPORT:-auto}
@@ -48,11 +56,9 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
-      milvus-standalone:
-        condition: service_started
 
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: travel
       POSTGRES_PASSWORD: travel
@@ -75,7 +81,9 @@ services:
     volumes:
       - redisdata:/data
 
+  # ------------------------- 可选：大规模分布式向量库 Profile (--profile milvus) -------------------------
   etcd:
+    profiles: ["milvus"]
     image: milvusdb/etcd:3.5.5-r2
     environment:
       ETCD_AUTO_COMPACTION_MODE: revision
@@ -86,6 +94,7 @@ services:
       - etcd_data:/etcd
 
   minio:
+    profiles: ["milvus"]
     image: minio/minio:RELEASE.2023-03-20T20-16-18Z
     environment:
       MINIO_ACCESS_KEY: minioadmin
@@ -102,6 +111,7 @@ services:
       retries: 3
 
   milvus-standalone:
+    profiles: ["milvus"]
     image: milvusdb/milvus:v2.4.6
     command: ["milvus", "run", "standalone"]
     environment:
@@ -109,9 +119,8 @@ services:
       MINIO_ADDRESS: minio:9000
     ports:
       - "19530:19530"
-      - "9091:9091"
     volumes:
-      - milvusdata:/var/lib/milvus
+      - milvus_data:/var/lib/milvus
     depends_on:
       - etcd
       - minio
@@ -119,6 +128,6 @@ services:
 volumes:
   pgdata:
   redisdata:
-  milvusdata:
   etcd_data:
   minio_data:
+  milvus_data:

@@ -27,9 +27,24 @@ class Settings(BaseSettings):
     embedding_dim: int = 1024
     database_url: str = "postgresql+asyncpg://user:pass@localhost:5432/procurement_agent"
     redis_url: str = "redis://localhost:6379/0"
+    #: 向量存储后端：pgvector（默认，复用 PostgreSQL 免运维 Milvus 集群）/ memory（本地零依赖）/ milvus（大规模分布式 profile）。
+    vector_backend: str = "pgvector"
     milvus_host: str = "localhost"
     milvus_port: int = 19530
     log_level: str = "INFO"
+
+    # ---------------------------------------------------------------- 插件化业务域与 Skills（Pi-Style Harness）
+    #: 启用的业务扩展包（逗号分隔）：travel,procurement
+    active_domains: str = "travel,procurement"
+    default_domain: str = "travel"
+    #: 声明式技能层开关与目录
+    skills_enabled: bool = True
+    skills_dir: str = "skills"
+    skills_shadow_mode: bool = False
+    #: ContextPipeline 大工具输出自动引用卸载阈值（字符/近似 token 控制）
+    context_tool_offload_tokens: int = 1200
+    #: 是否开启树状会话（DAG 分支多方案比选与回溯）
+    session_tree_enabled: bool = True
 
     # ---------------------------------------------------------------- 鉴权与来源
     # 认证一律走 Bearer token；主体字段（工号/部门/职级）只从这里来，不接受 LLM 抽取。

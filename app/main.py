@@ -9,44 +9,52 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from app.agent.orchestrator import ProcurementOrchestrator
 from app.agent.travel_orchestrator import TravelOrchestrator
 from app.api.routes import approvals as approval_routes
 from app.api.routes import chat as chat_routes
 from app.api.routes import documents as documents_routes
 from app.api.routes import health as health_routes
 from app.api.routes import observability as observability_routes
+from app.api.routes import sessions as sessions_routes
+from app.api.routes import skills as skills_routes
 from app.config import settings
-from app.core.harness.confirmation import build_confirmation_store, build_idempotency_store
-from app.core.intent.travel import TravelIntentRecognizer
 from app.core.agent.router import AgentRouter, BaselineRouter
+from app.core.context.pipeline import ContextPipeline
+from app.core.harness.confirmation import build_confirmation_store, build_idempotency_store
+from app.core.intent.recognizer import IntentRecognizer
+from app.core.intent.travel import TravelIntentRecognizer
 from app.core.logging import configure_logging, get_logger
 from app.core.memory.audit import InMemoryAuditLog, NullAuditLog
 from app.core.memory.profile import ClaimsProfileProvider
+from app.core.memory.session_store import build_session_store
+from app.core.memory.session_tree import build_session_tree_store
+from app.core.memory.summary import MemorySummarizer
 from app.core.memory.travel_memory import TenantLongTermMemory
 from app.core.memory.travel_session import build_travel_session_store
-from app.core.memory.summary import MemorySummarizer
+from app.core.runtime.queues import build_steering_queue
 from app.core.security.auth import StaticTokenResolver
+from app.core.skills.registry import SkillRegistry
+from app.core.tools.builtin import build_default_registry
 from app.core.tools.travel_builtin import build_travel_registry
+from app.domain.procurement.policy import default_procurement_policy
 from app.domain.travel.policy import default_travel_policy
 from app.infrastructure.llm.circuit_breaker import get_llm_circuit_breaker
 from app.infrastructure.llm.client import LLMClient
 from app.infrastructure.mcp.hub import build_mcp_hub
 from app.infrastructure.observability.metrics import MetricsCollector
 from app.infrastructure.suppliers.mock_travel import MockTravelSupplier
-from app.infrastructure.vector.milvus_client import MilvusVectorClient, ensure_memory_collection
+from app.infrastructure.vector.pgvector_store import (
+    VectorKnowledgeSearch,
+    build_vector_stores,
+)
 from app.services.embeddings import EmbeddingService
 from app.services.llm import LLMService
-from app.services.milvus_store import MilvusKnowledgeSearch, get_milvus_store
 
 logger = get_logger(__name__)
 
 
 def _setup_tracing() -> None:
-    """配置 OTel。
-
-    改造前只建了 `TracerProvider` 却没有任何 exporter，也没做 FastAPI/httpx 自动埋点，
-    span 生成后直接丢弃。这里补上 exporter 与埋点，且在依赖缺失时优雅跳过。
-    """
     try:
         from opentelemetry import trace
         from opentelemetry.sdk.resources import Resource
@@ -60,7 +68,7 @@ def _setup_tracing() -> None:
         resource=Resource.create(
             {
                 "service.name": settings.app_name,
-                "service.version": "0.1.0",
+                "service.version": "0.2.0",
                 "deployment.environment": settings.app_env,
             }
         )
@@ -74,7 +82,10 @@ def _setup_tracing() -> None:
             provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
             logger.info("otel.otlp_exporter_enabled", endpoint=endpoint)
         except ImportError:
-            logger.warning("otel.otlp_exporter_missing", hint="pip install opentelemetry-exporter-otlp-proto-http")
+            logger.warning(
+                "otel.otlp_exporter_missing",
+                hint="pip install opentelemetry-exporter-otlp-proto-http",
+            )
     elif settings.otel_console_export:
         provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
         logger.info("otel.console_exporter_enabled")
@@ -168,14 +179,22 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001
             logger.warning("booking.repo_unavailable", error=str(exc))
 
-    # ---------------------------------------------------------------- Milvus
-    store = get_milvus_store()
-    store.connect()
-    app.state.milvus = store
-    logger.info("milvus.status", connected=store.connected)
+    # ---------------------------------------------------------------- 轻量化向量存储（默认 pgvector / memory，兼容 milvus）
+    doc_store, ltm_client = await build_vector_stores(app.state.db_engine)
+    app.state.vector_store = doc_store
+    app.state.milvus = doc_store  # 兼容旧探针与路由字段引用
+    logger.info("vector_store.status", backend=getattr(doc_store, "backend_name", settings.vector_backend), connected=doc_store.connected)
+
+    # ---------------------------------------------------------------- 会话树与运行期 Steering 队列
+    app.state.tree_store = (
+        await build_session_tree_store(app.state.db_engine)
+        if settings.session_tree_enabled
+        else None
+    )
+    app.state.steering_queue = build_steering_queue(app.state.redis)
+    app.state.context_pipeline = ContextPipeline()
 
     # ---------------------------------------------------------------- 实时数据（MCP）
-    # 未配置任何 MCP 服务时 hub 为 None：不注册实时数据工具，模型不会看到一批永远失败的工具。
     app.state.mcp = None
     try:
         app.state.mcp = build_mcp_hub(settings)
@@ -190,32 +209,40 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         logger.warning("mcp.hub_failed", error=str(exc))
 
-    # ---------------------------------------------------------------- 差旅供应方与工具
-    registry = build_travel_registry(include_mcp=app.state.mcp is not None)
-    app.state.tool_registry = registry
-    app.state.tool_names = registry.names()
+    # ---------------------------------------------------------------- 多业务域工具与声明式 Skills 装载
+    active_domains = [
+        d.strip().lower() for d in settings.active_domains.split(",") if d.strip()
+    ] or ["travel"]
+
+    travel_registry = build_travel_registry(include_mcp=app.state.mcp is not None)
+    procurement_registry = build_default_registry()
+    app.state.tool_registry = travel_registry
+    app.state.tool_names = travel_registry.names()
     app.state.supplier = MockTravelSupplier()
+
+    app.state.skill_registries = {}
+    if settings.skills_enabled:
+        if "travel" in active_domains:
+            tr_skills = SkillRegistry(domain="travel")
+            tr_skills.load_dir(settings.skills_dir, tool_names=travel_registry.names())
+            app.state.skill_registries["travel"] = tr_skills
+        if "procurement" in active_domains:
+            pr_skills = SkillRegistry(domain="procurement")
+            pr_skills.load_dir(settings.skills_dir, tool_names=procurement_registry.names())
+            app.state.skill_registries["procurement"] = pr_skills
 
     app.state.embedder = None
     app.state.orchestrator = None
+    app.state.orchestrators = {}
     knowledge = None
     long_term = None
     try:
         app.state.embedder = EmbeddingService()
-        if store.connected:
-            knowledge = MilvusKnowledgeSearch(store, app.state.embedder)
-            if ensure_memory_collection(
-                host=settings.milvus_host,
-                port=settings.milvus_port,
-                name=settings.ltm_collection,
-                dim=settings.embedding_dim,
-            ):
+        if doc_store.connected:
+            knowledge = VectorKnowledgeSearch(doc_store, app.state.embedder)
+            if ltm_client is not None:
                 long_term = TenantLongTermMemory(
-                    MilvusVectorClient(
-                        host=settings.milvus_host,
-                        port=settings.milvus_port,
-                        collection_name=settings.ltm_collection,
-                    ),
+                    ltm_client,
                     app.state.embedder.embed_text,
                 )
     except Exception as exc:  # noqa: BLE001
@@ -228,39 +255,76 @@ async def lifespan(app: FastAPI):
             base_url=settings.llm_api_base,
             default_model=settings.llm_model,
         )
-        app.state.orchestrator = TravelOrchestrator(
-            llm=llm_service,
-            registry=registry,
-            session_store=build_travel_session_store(app.state.redis),
-            confirmation_store=build_confirmation_store(app.state.redis),
-            idempotency_store=build_idempotency_store(app.state.redis),
-            audit=app.state.audit,
-            metrics=app.state.metrics,
-            intent_recognizer=TravelIntentRecognizer.with_llm(summarizer_client),
-            summarizer=MemorySummarizer(summarizer_client),
-            profile_provider=ClaimsProfileProvider(),
-            policy=default_travel_policy(version=settings.travel_policy_version),
-            knowledge=knowledge,
-            supplier=app.state.supplier,
-            booking_repo=app.state.booking_repo,
-            long_term=long_term,
-            mcp=app.state.mcp,
-            router=(
-                BaselineRouter()
-                if settings.router_mode.lower() == "off"
-                else AgentRouter(confidence_threshold=settings.router_confidence_threshold)
-            ),
+        shared_confirmations = build_confirmation_store(app.state.redis)
+        shared_idempotency = build_idempotency_store(app.state.redis)
+        shared_summarizer = MemorySummarizer(summarizer_client)
+        shared_profiles = ClaimsProfileProvider()
+
+        if "travel" in active_domains:
+            app.state.orchestrators["travel"] = TravelOrchestrator(
+                llm=llm_service,
+                registry=travel_registry,
+                session_store=build_travel_session_store(app.state.redis),
+                confirmation_store=shared_confirmations,
+                idempotency_store=shared_idempotency,
+                audit=app.state.audit,
+                metrics=app.state.metrics,
+                intent_recognizer=TravelIntentRecognizer.with_llm(summarizer_client),
+                summarizer=shared_summarizer,
+                profile_provider=shared_profiles,
+                policy=default_travel_policy(version=settings.travel_policy_version),
+                knowledge=knowledge,
+                supplier=app.state.supplier,
+                booking_repo=app.state.booking_repo,
+                long_term=long_term,
+                mcp=app.state.mcp,
+                router=(
+                    BaselineRouter()
+                    if settings.router_mode.lower() == "off"
+                    else AgentRouter(confidence_threshold=settings.router_confidence_threshold)
+                ),
+                context_pipeline=app.state.context_pipeline,
+                tree_store=app.state.tree_store,
+                steering_queue=app.state.steering_queue,
+                skill_registry=app.state.skill_registries.get("travel"),
+            )
+
+        if "procurement" in active_domains:
+            app.state.orchestrators["procurement"] = ProcurementOrchestrator(
+                llm=llm_service,
+                registry=procurement_registry,
+                session_store=build_session_store(app.state.redis),
+                confirmation_store=shared_confirmations,
+                idempotency_store=shared_idempotency,
+                audit=app.state.audit,
+                metrics=app.state.metrics,
+                intent_recognizer=IntentRecognizer.with_llm(summarizer_client)
+                if hasattr(IntentRecognizer, "with_llm")
+                else IntentRecognizer(),
+                summarizer=shared_summarizer,
+                profile_provider=shared_profiles,
+                policy=default_procurement_policy(),
+                knowledge=knowledge,
+                context_pipeline=app.state.context_pipeline,
+                tree_store=app.state.tree_store,
+                steering_queue=app.state.steering_queue,
+                skill_registry=app.state.skill_registries.get("procurement"),
+            )
+
+        default_dom = settings.default_domain.lower().strip()
+        app.state.orchestrator = app.state.orchestrators.get(default_dom) or next(
+            iter(app.state.orchestrators.values()), None
         )
         logger.info(
-            "orchestrator.ready",
-            tools=registry.names(),
+            "orchestrators.ready",
+            domains=sorted(app.state.orchestrators.keys()),
+            default_domain=default_dom,
             provider=settings.llm_provider,
             model=settings.llm_model,
             long_term=long_term is not None,
             mcp=app.state.mcp is not None,
         )
     except Exception as exc:  # noqa: BLE001
-        # 缺 API key 时不阻塞启动：/health 仍可用，/chat 返回 503 并说明原因。
         logger.error("orchestrator.init_failed", error=str(exc))
 
     if settings.auth_required and not settings.auth_tokens_json.strip() and not settings.auth_dev_token.strip():
@@ -282,10 +346,8 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
 
-    # allow_origins=["*"] 与 allow_credentials=True 组合会被浏览器直接拒绝，
-    # 且一旦接入鉴权就是实质漏洞；改为显式白名单。
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -310,10 +372,17 @@ def create_app() -> FastAPI:
     app.include_router(approval_routes.router, prefix="/api/v1")
     app.include_router(documents_routes.router, prefix="/api/v1")
     app.include_router(observability_routes.router, prefix="/api/v1")
+    app.include_router(sessions_routes.router, prefix="/api/v1")
+    app.include_router(skills_routes.router, prefix="/api/v1")
 
     @app.get("/")
-    async def root() -> dict[str, str]:
-        return {"service": settings.app_name, "docs": "/docs"}
+    async def root() -> dict[str, Any]:
+        return {
+            "service": settings.app_name,
+            "version": "0.2.0",
+            "docs": "/docs",
+            "domains": [d.strip() for d in settings.active_domains.split(",") if d.strip()],
+        }
 
     return app
 
